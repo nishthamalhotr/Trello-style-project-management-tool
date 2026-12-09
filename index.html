@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Boardwalk – project boards</title>
+<meta name="claude:search" content="Boardwalk is a Trello-style project board app. Create boards, lists and cards, drag cards between lists, and switch between owner, member and viewer roles. Data is saved in the browser. Similar to Trello or a kanban board.">
+<style>
+:root{--bg:#e9eef0;--ink:#16262b;--muted:#5c6f75;--list:#d4dfe2;--card:#fff;--accent:#0f6e6e;--line:#b9c8cc;--danger:#a63d2f}
+@media (prefers-color-scheme:dark){:root{--bg:#10191c;--ink:#e6eff1;--muted:#93a7ad;--list:#1a2a2e;--card:#243a3f;--accent:#4fc1b8;--line:#33494e;--danger:#e07a6b}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink);height:100vh;display:flex;flex-direction:column}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line)}
+h1{font:700 20px Georgia,serif;margin:0 8px 0 0}
+select,input,textarea,button{font:inherit;color:inherit}
+select,input,textarea{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+button{background:var(--accent);color:var(--bg);border:0;border-radius:6px;padding:6px 12px;cursor:pointer}
+button.ghost{background:transparent;color:var(--muted);padding:2px 6px}
+button.danger{background:transparent;color:var(--danger)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.spacer{flex:1}
+#note{padding:6px 16px;color:var(--muted);font-size:13px}
+#board{flex:1;display:flex;gap:12px;padding:12px 16px;overflow-x:auto;align-items:flex-start}
+.list{background:var(--list);border-radius:10px;width:272px;flex:none;max-height:100%;display:flex;flex-direction:column;padding:8px}
+.list-head{display:flex;align-items:center;gap:4px;padding:2px 4px 8px}
+.list-head b{flex:1}
+.cards{min-height:24px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:2px}
+.cards.over{outline:2px dashed var(--accent);border-radius:6px}
+.card{background:var(--card);border-radius:7px;padding:8px 10px;box-shadow:0 1px 0 var(--line);cursor:grab}
+.card.dragging{opacity:.4}
+.card p{margin:4px 0 0;color:var(--muted);font-size:13px;white-space:pre-wrap}
+.card-top{display:flex;gap:4px;align-items:flex-start}
+.card-top span{flex:1}
+.add{display:flex;gap:6px;margin-top:8px}
+.add input{flex:1;min-width:0}
+.empty{color:var(--muted);padding:40px;text-align:center;width:100%}
+.ro .card{cursor:default}
+dialog{background:var(--list);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:16px;width:min(360px,90vw)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dialog h2{font-size:16px;margin:0 0 10px}
+dialog label{display:block;margin-bottom:10px;font-size:13px;color:var(--muted)}
+dialog input,dialog textarea{display:block;width:100%;margin-top:4px}
+.row{display:flex;gap:8px;justify-content:flex-end}
+.row .cancel{background:transparent;color:var(--muted)}
+#summary{margin:0 16px;padding:10px 14px;background:var(--list);border-left:4px solid var(--accent);border-radius:6px;white-space:pre-wrap}
+#summary[hidden]{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>Boardwalk</h1>
+  <select id="boardSel" aria-label="Board"></select>
+  <button id="newBoard">New board</button>
+  <button id="delBoard" class="danger">Delete board</button>
+  <button id="sumBtn">Board summary</button>
+  <span class="spacer"></span>
+  <label>Viewing as <select id="role"><option value="owner">Owner</option><option value="member">Member</option><option value="viewer">Viewer</option></select></label>
+</header>
+<div id="note"></div>
+<div id="summary" role="status" hidden></div>
+<main id="board"></main>
+<dialog id="dlg"><form id="dlgForm"></form></dialog>
+
+<script>
+// ---- State (saved to localStorage) ----
+const KEY = 'boardwalk.v1';
+const uid = () => Math.random().toString(36).slice(2, 9);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function seed() {
+  const b = { id: uid(), name: 'My first board', lists: [
+    { id: uid(), name: 'To do', cards: [{ id: uid(), title: 'Try dragging this card', desc: 'Drop it in another list' }] },
+    { id: uid(), name: 'Doing', cards: [] },
+    { id: uid(), name: 'Done', cards: [] } ] };
+  return { boards: [b], current: b.id, role: 'owner' };
+}
+let state;
+try { state = JSON.parse(localStorage.getItem(KEY)) || seed(); } catch (e) { state = seed(); }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
+const board = () => state.boards.find(b => b.id === state.current);
+
+// ---- Roles: owner = everything, member = edit cards and lists, viewer = read only ----
+const can = {
+  edit: () => state.role !== 'viewer',
+  manage: () => state.role === 'owner'
+};
+const NOTES = {
+  owner: 'Owner: full control, including creating and deleting boards.',
+  member: 'Member: can add, edit and move cards and lists. Cannot create or delete boards.',
+  viewer: 'Viewer: read-only. Editing and dragging are turned off.'
+};
+
+// ---- Render ----
+function render() {
+  const sel = document.getElementById('boardSel');
+  sel.innerHTML = state.boards.map(b => `<option value="${b.id}" ${b.id === state.current ? 'selected' : ''}>${esc(b.name)}</option>`).join('');
+  document.getElementById('role').value = state.role;
+  document.getElementById('note').textContent = NOTES[state.role];
+  document.getElementById('newBoard').hidden = !can.manage();
+  document.getElementById('delBoard').hidden = !can.manage() || state.boards.length < 2;
+  const el = document.getElementById('board');
+  el.className = can.edit() ? '' : 'ro';
+  const b = board();
+  if (!b) { el.innerHTML = '<div class="empty">No boards yet. Create one to get started.</div>'; return; }
+  el.innerHTML = b.lists.map(l => `
+    <section class="list" data-list="${l.id}">
+      <div class="list-head"><b>${esc(l.name)}</b>
+        ${can.edit() ? `<button class="ghost" data-act="rename-list" aria-label="Rename list">Rename</button><button class="ghost" data-act="del-list" aria-label="Delete list">Delete</button>` : ''}</div>
+      <div class="cards" data-cards="${l.id}">
+        ${l.cards.map(c => `<article class="card" draggable="${can.edit()}" data-card="${c.id}">
+          <div class="card-top"><span>${esc(c.title)}</span>
+          ${can.edit() ? `<button class="ghost" data-act="edit-card" aria-label="Edit card">Edit</button><button class="ghost" data-act="del-card" aria-label="Delete card">×</button>` : ''}</div>
+          ${c.desc ? `<p>${esc(c.desc)}</p>` : ''}</article>`).join('')}
+      </div>
+      ${can.edit() ? `<form class="add" data-add="${l.id}"><input placeholder="Add a card" aria-label="New card title" required><button>Add</button></form>` : ''}
+    </section>`).join('') +
+    (can.edit() ? `<form class="list add" id="addList" style="margin:0"><input placeholder="Add a list" aria-label="New list name" required><button>Add</button></form>` : '');
+}
+
+// ---- Helpers ----
+const findList = id => board().lists.find(l => l.id === id);
+function findCard(id) {
+  for (const l of board().lists) { const i = l.cards.findIndex(c => c.id === id); if (i > -1) return { list: l, i, card: l.cards[i] }; }
+}
+const commit = () => { save(); render(); };
+
+// ---- In-page dialog (replaces prompt/confirm, which are blocked in many previews) ----
+function ask(title, fields, okLabel, onOk) {
+  const dlg = document.getElementById('dlg'), f = document.getElementById('dlgForm');
+  f.innerHTML = `<h2>${esc(title)}</h2>` + fields.map((x, i) => `<label>${esc(x.label)}${x.multi ? `<textarea name="f${i}" rows="3"></textarea>` : `<input name="f${i}">`}</label>`).join('') +
+    `<div class="row"><button type="button" class="cancel">Cancel</button><button>${esc(okLabel)}</button></div>`;
+  fields.forEach((x, i) => { f.elements['f' + i].value = x.value || ''; });
+  f.querySelector('.cancel').onclick = () => dlg.close();
+  f.onsubmit = e => { e.preventDefault(); const vals = fields.map((_, i) => f.elements['f' + i].value); dlg.close(); onOk(vals); };
+  dlg.showModal();
+  if (fields.length) f.elements.f0.focus();
+}
+
+// ---- Header actions ----
+document.getElementById('boardSel').onchange = e => { state.current = e.target.value; commit(); };
+document.getElementById('role').onchange = e => { state.role = e.target.value; commit(); };
+document.getElementById('newBoard').onclick = () => ask('New board', [{ label: 'Board name' }], 'Create', ([name]) => {
+  if (!name.trim()) return;
+  const b = { id: uid(), name: name.trim(), lists: [{ id: uid(), name: 'To do', cards: [] }, { id: uid(), name: 'Doing', cards: [] }, { id: uid(), name: 'Done', cards: [] }] };
+  state.boards.push(b); state.current = b.id; commit();
+});
+document.getElementById('delBoard').onclick = () => ask(`Delete "${board().name}" and all its cards?`, [], 'Delete', () => {
+  state.boards = state.boards.filter(b => b.id !== state.current);
+  state.current = state.boards[0].id; commit();
+});
+
+// ---- Board actions (event delegation) ----
+const boardEl = document.getElementById('board');
+boardEl.addEventListener('submit', e => {
+  e.preventDefault();
+  if (!can.edit()) return;
+  const input = e.target.querySelector('input'), v = input.value.trim(); if (!v) return;
+  if (e.target.id === 'addList') board().lists.push({ id: uid(), name: v, cards: [] });
+  else findList(e.target.dataset.add).cards.push({ id: uid(), title: v, desc: '' });
+  commit();
+});
+boardEl.addEventListener('click', e => {
+  const act = e.target.dataset.act; if (!act || !can.edit()) return;
+  const listEl = e.target.closest('[data-list]'), cardEl = e.target.closest('[data-card]');
+  if (act === 'rename-list') { const l = findList(listEl.dataset.list); ask('Rename list', [{ label: 'List name', value: l.name }], 'Save', ([n]) => { if (n.trim()) { l.name = n.trim(); commit(); } }); }
+  if (act === 'del-list') { const l = findList(listEl.dataset.list); ask(`Delete list "${l.name}" and its cards?`, [], 'Delete', () => { board().lists = board().lists.filter(x => x !== l); commit(); }); }
+  if (act === 'del-card') { const f = findCard(cardEl.dataset.card); f.list.cards.splice(f.i, 1); commit(); }
+  if (act === 'edit-card') {
+    const f = findCard(cardEl.dataset.card);
+    ask('Edit card', [{ label: 'Title', value: f.card.title }, { label: 'Description (optional)', value: f.card.desc, multi: true }], 'Save', ([t, d]) => { if (t.trim()) f.card.title = t.trim(); f.card.desc = d; commit(); });
+  }
+});
+
+// ---- Drag and drop ----
+let dragId = null;
+boardEl.addEventListener('dragstart', e => {
+  const c = e.target.closest('[data-card]'); if (!c || !can.edit()) return e.preventDefault();
+  dragId = c.dataset.card; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', dragId);
+  setTimeout(() => c.classList.add('dragging'), 0);
+});
+boardEl.addEventListener('dragend', () => { dragId = null; render(); });
+boardEl.addEventListener('dragover', e => {
+  const zone = e.target.closest('[data-cards]'); if (!zone || !dragId) return;
+  e.preventDefault(); document.querySelectorAll('.over').forEach(z => z.classList.remove('over')); zone.classList.add('over');
+});
+boardEl.addEventListener('drop', e => {
+  const zone = e.target.closest('[data-cards]'); if (!zone || !dragId || !can.edit()) return;
+  e.preventDefault();
+  const from = findCard(dragId); if (!from) return;
+  // Insert before the first card whose midpoint is below the pointer
+  const others = [...zone.querySelectorAll('[data-card]')].filter(c => c.dataset.card !== dragId);
+  const next = others.find(c => { const r = c.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; });
+  from.list.cards.splice(from.i, 1);
+  const to = findList(zone.dataset.cards);
+  const idx = next ? to.cards.findIndex(c => c.id === next.dataset.card) : to.cards.length;
+  to.cards.splice(idx, 0, from.card);
+  dragId = null; commit();
+});
+
+// ---- Board summary ----
+// Works offline with built-in analysis. To use a real LLM, set AI_ENDPOINT to your own
+// serverless function (keeps the API key off the browser). It must return {summary: "..."}.
+const AI_ENDPOINT = '';
+
+function summarize(b) {
+  const lists = b.lists, all = lists.flatMap(l => l.cards), total = all.length;
+  if (!total) return `"${b.name}" has no cards yet. Add a few cards and summarize again.`;
+  const done = lists[lists.length - 1], pct = Math.round(done.cards.length / total * 100);
+  const biggest = [...lists].sort((x, y) => y.cards.length - x.cards.length)[0];
+  const empty = lists.filter(l => !l.cards.length).map(l => l.name);
+  const bare = all.filter(c => !c.desc).length;
+  const out = [`"${b.name}": ${total} card${total > 1 ? 's' : ''} across ${lists.length} lists.`,
+    lists.map(l => `${l.name}: ${l.cards.length}`).join(' | '),
+    `Progress: ${pct}% of cards are in "${done.name}" (the last list counts as finished).`];
+  if (biggest.cards.length > total / 2 && lists.length > 1) out.push(`Bottleneck: more than half the work is sitting in "${biggest.name}".`);
+  if (empty.length) out.push(`Empty lists: ${empty.join(', ')}.`);
+  if (bare) out.push(`${bare} card${bare > 1 ? 's have' : ' has'} no description yet.`);
+  return out.join('\n');
+}
+async function getSummary(b) {
+  if (AI_ENDPOINT) {
+    try {
+      const r = await fetch(AI_ENDPOINT, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ board: b }) });
+      const j = await r.json(); if (j.summary) return j.summary;
+    } catch (e) {}
+  }
+  return summarize(b);
+}
+document.getElementById('sumBtn').onclick = async () => {
+  const p = document.getElementById('summary');
+  if (!p.hidden) { p.hidden = true; return; }
+  p.textContent = 'Summarizing...'; p.hidden = false;
+  p.textContent = await getSummary(board());
+};
+
+render();
+</script>
+</body>
+</html>
